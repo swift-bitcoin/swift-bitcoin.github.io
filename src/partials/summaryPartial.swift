@@ -1,6 +1,13 @@
 import SwiftySites
 
-func summaryPartial(_ post: Post) -> String { """
+func summaryPartial(_ post: Post) -> String {
+    let summary: Substring
+    if let end = post.content.range(of: "</p>") {
+        summary = post.content[..<end.upperBound]
+    } else {
+        summary = post.content.split(separator: "\n").first ?? ""
+    }
+    return """
 <article class="summary">
     <header>
         <p class="date"><a href="\(post.path)">\(post.dateFormatted)</a> • <a href="/category/\(post.category)">\(post.category.name)</a></p>
@@ -9,7 +16,8 @@ func summaryPartial(_ post: Post) -> String { """
         </h1>
     </header>
     <main>
-    \(post.content.split(separator: "\n")[0])
+    \(summary)
     </main>
 </article>
-""" }
+"""
+}
