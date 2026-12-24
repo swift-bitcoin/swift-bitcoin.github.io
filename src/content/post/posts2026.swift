@@ -750,3 +750,188 @@ let transaction = try signed.extractTransaction()
 [bip371]: https://github.com/bitcoin/bips/blob/master/bip-0371.mediawiki
 [guidelines]: https://www.swift.org/documentation/api-design-guidelines/
 """ }
+
+let post20 = Post("/post/2026-12-24-reshaping-the-swift-bitcoin-api", "Reshaping the Swift Bitcoin API", "2026-12-24T12:00:00Z", .implementation) { """
+Before Swift Bitcoin reaches 1.0, we went through every module and revisited its public API. We wanted three things: an API that reads like idiomatic Swift, a public surface no bigger than it needs to be, and modules that each work on their own. Someone who needs only keys and signatures, or only the peer-to-peer wire protocol, should be able to use that one module without the rest of the package. Along the way we fixed crashes on malformed input, found and fixed several protocol bugs, and settled on one consistent way to represent bytes, hashes and hex.
+
+## What we set out to do
+
+Swift Bitcoin grew from the inside out. Many public types existed because another module in the package needed them, not because someone using the library would. We reviewed each module with four questions in mind:
+
+- **Is it idiomatic?** Names should follow the Swift API Design Guidelines and read clearly where they're used. Where Apple's frameworks already have a good answer, we follow it. For keys and signatures, that means CryptoKit.
+- **Does it need to be public?** If a symbol exists only so that other modules in the package can use it, it is now `package`. Making a symbol public later is easy, but removing a public symbol after 1.0 breaks code that uses it.
+- **Does the module stand on its own?** Each module should solve a problem by itself. A reader of its documentation should never have to go to another module's internals to understand it.
+- **Is it safe?** Malformed or hostile input must throw an error, never crash the process.
+
+## API shape
+
+A few conventions now apply across the whole package.
+
+**Bytes in, bytes out.** Public APIs accept any byte collection and return `[UInt8]`. Faster overloads that take a `Span` exist, but only inside the package.
+
+**Explicit serialization.** The low-level binary coding protocols are internal to the package. A type that has a wire format shows it with one initializer that reads it and one property that writes it:
+
+```swift
+let tx = try Transaction(bytes)           // throws(DeserializationError)
+let bytes = tx.serialized
+let stripped = tx.serialized(includingWitness: false)
+
+let block = try Block(blockBytes)
+let psbt = try PartiallySignedTransaction(base64: text)
+```
+
+**Typed errors.** Public functions declare exactly which error they throw. Each module's error type is declared at the top level, so code that handles errors can use exhaustive `switch` statements:
+
+```swift
+func processBlock(_ block: Block) async throws(BlockchainError)
+func processMessage(_ message: NetworkMessage, from id: PeerID) async throws(NodeError)
+func derived(at index: Int, hardened: Bool = false) throws(ExtendedKeyError) -> ExtendedKey
+```
+
+**`Int` at the boundaries.** Heights, indices, ports and versions are `Int`. Fixed-size integers such as `UInt64` appear only where the exact bit width is part of what the value means, as in a ping nonce.
+
+**One rule for hex.** Values are stored as bytes, and hex is only used where text enters or leaves the library: command-line arguments and output, RPC JSON, descriptor text and logs.
+- **Hashes and 256-bit numbers** are shown most significant byte first, the way Bitcoin Core and block explorers show them. They use `displayHex`, and their `description` matches it. This covers transaction and block IDs, `Target` and `Chainwork`.
+- **Byte strings** are shown in byte order, through a single codec, `Base16`. This covers keys, signatures, scripts and raw transactions. Byte strings have no byte order to choose, so no type needs a hex API of its own.
+
+```swift
+let id = TransactionIdentifier(displayHex: "4a5e1e4b…")   // optional
+print(tx.id)                                             // same as tx.id.displayHex
+
+let key = try SecretKey(rawRepresentation: Base16.decode(hex))
+print(Base16.encode(signature.rawRepresentation))
+```
+
+## Module by module
+
+### BitcoinCrypto
+
+BitcoinCrypto adds the parts of Bitcoin cryptography that swift-crypto and CryptoKit don't provide: secp256k1 keys, ECDSA, Schnorr and recoverable signatures, and Bitcoin's own hash functions. We gave it the same API shape as CryptoKit:
+
+```swift
+let secretKey = SecretKey()
+let publicKey = secretKey.publicKey
+
+let signature = secretKey.schnorrSignature(for: message)
+publicKey.isValidSignature(signature, for: message)       // true
+
+let der = secretKey.ecdsaSignature(for: message).derRepresentation
+let restored = PublicKey(compressedRepresentation: bytes)
+let tweaked = publicKey.xOnlyTweaked(by: tweak)
+
+let digest = Hash160.hash(data: publicKey.compressedRepresentation)
+```
+
+A secret key's `description` is redacted, so a key can't end up in a log by accident.
+
+### BitcoinBase
+
+BitcoinBase is the core of the library: transactions, blocks, scripts and the script interpreter. Because it is the module people reach for first, it got the most attention.
+
+- Computing a signature hash is now a method on the transaction being signed.
+- `OutputTemplate` recognizes the standard output types.
+- Script errors are public and typed.
+
+```swift
+let hash = try tx.taprootSignatureHash(input: 0, prevouts: prevouts)   // throws(SignatureHashError)
+let stack = try script.run(tx: tx, input: 0, prevouts: prevouts)       // throws(ScriptError)
+
+switch output.script.outputTemplate {
+case .payToTaproot(let outputKey): …
+case .payToWitnessPubkeyHash(let hash): …
+default: …
+}
+```
+
+`TapscriptTree` is now built from scripts and leaves. Its taproot types (`TapLeafHash`, `TapNodeHash` and `ControlBlock`) moved into Base, so Wallet descriptors and PSBTs use the same types. A block stores its `compactTarget` exactly as it appears on the wire and also exposes a decoded `target`.
+
+### BitcoinMiniscript and BitcoinMiniscriptBuilder
+
+Miniscript stays a focused parsing, compiling and satisfying engine. The result-builder DSL and the `#miniscript` macro moved to their own module, so apps that don't use them don't pay for a macro plugin.
+
+```swift
+let miniscript = try Miniscript("and_v(v:pk(\\(key)),older(144))", context: .tapscript)
+let ops = miniscript.compiled
+let witness = try miniscript.satisfaction(using: satisfier)
+```
+
+### BitcoinWallet
+
+BitcoinWallet covers addresses, extended keys, mnemonics and output descriptors, and ties Miniscript to real outputs:
+
+```swift
+let mnemonic = MnemonicPhrase(wordCount: 24)
+let root = try ExtendedKey(seed: mnemonic.seed())
+let account = try root.derived(at: 84, hardened: true)
+
+let address = TaprootAddress(publicKey, network: .regtest)
+let descriptor = try Descriptor(parsing: "tr(\\(key))")
+```
+
+Secrets such as WIF keys and mnemonics don't print themselves through `description`. You have to ask for them explicitly with `serialized` or `phrase`.
+
+### BitcoinPSBT
+
+BitcoinPSBT implements BIP174 and BIP371 for the roles that create, update, sign, combine and finalize a PSBT. Methods that return a modified copy come in pairs with methods that change the PSBT in place, following the Swift naming convention, as in `combine(with:)` and `combined(with:)`:
+
+```swift
+var psbt = try PartiallySignedTransaction(base64: text)
+try psbt.update(input: 0, with: descriptor)
+try psbt.sign(using: extendedKey)
+psbt.finalize()
+let tx = try psbt.extractTransaction()
+```
+
+### BitcoinBlockchain
+
+`BlockchainService` is an actor that validates blocks and transactions and stores the chain. Storage failures now reach the caller as errors instead of crashing the process. Changes to the chain arrive as an `AsyncStream`:
+
+```swift
+let blockchain = try await BlockchainService(params: .regtest)
+try await blockchain.processBlock(block)
+
+for await update in await blockchain.blockUpdates() {
+    print(update.height, update.block.id)
+}
+let coin = try await blockchain.unspentOutput(for: outpoint)
+```
+
+### BitcoinTransport
+
+The peer-to-peer wire protocol is public, documented and evolved through BIPs, so we made Transport's messages public as well. An app can build and decode messages itself, or drive `NodeService`, which handles protocol state but does no I/O of its own. That makes it possible to connect the node to SwiftNIO, a test harness or a completely different network stack:
+
+```swift
+let node = await NodeService(blockchain: blockchain, config: .init(network: .regtest))
+let peer = await node.addPeer(host: "203.0.113.7", port: 18444)
+
+for await message in await node.outgoingMessages(for: peer) {
+    send(message.serialized)                              // your own I/O
+}
+try await node.processMessage(NetworkMessage(received), from: peer)
+
+let ping = NetworkMessage(PingMessage(), magicBytes: NodeNetwork.regtest.magicBytes)
+```
+
+### BitcoinRPC
+
+The RPC layer is the one module that isn't ready to be public. Ideally the client and the server would share a single definition of each command, but today that sharing doesn't exist. We made the module `package`-only, and its documentation describes the work needed to get there.
+
+## Challenges
+
+- **Documentation and module boundaries.** On Linux, the umbrella `Bitcoin` module caused a compiler cycle that left the documentation site blank. We moved the package's guides and tutorials into a separate documentation-only target. Now `tools/generate-docs.sh` builds documentation that includes internal symbols, for contributors, and Swift Package Index builds documentation of the public API, for people who use the package.
+- **Working alongside swift-crypto.** With member import visibility, extending swift-crypto's `SHA256` would have broken apps that use CryptoKit directly. Re-exporting all of swift-crypto would have flooded our documentation with its symbols. Instead, BitcoinCrypto's own hash types declare their members directly, so `import BitcoinCrypto` is enough to use them. A test checks that this keeps working.
+- **Name clashes.** Bitcoin and swift-crypto both have names like `SHA256` and `HashFunction`. Rather than invent awkward names, we rely on Swift's module selectors, as in `Crypto::SHA256`, for the rare cases where both modules are imported.
+- **Typed throws in practice.** Some closure-based APIs, such as tracing spans, can't carry a typed error yet. Those functions return a `Result` and throw its error afterwards. Inside the package, an untyped initializer sometimes won overload resolution over a public typed one, so internal callers use explicit helpers.
+- **Writing documentation turned up bugs.** Documenting the wire protocol against the BIPs exposed real bugs, which we fixed:
+  - BIP155 addresses used the wrong length prefix and port byte order.
+  - Indices in compact block messages could be out of range.
+  - Unknown protocol versions and inventory types were lost when decoded.
+  - Some messages from peers could crash the node.
+- **Hex and byte order.** The hardest part was deciding what hex is for. Once we separated numbers, which have a display order, from byte strings, which don't, the hex APIs each type used to have could go.
+
+## What's next
+
+- **Header sync limit.** The blockchain service returns at most 200 headers per request, but the node asks for more only after a reply with 2,000. The two need to agree on one limit.
+- **Shared RPC API.** RPC is the obvious next candidate for the public API, through a command definition that the client and the server share.
+- **Tutorial screenshots.** The tutorials compile against the new API, but their Terminal screenshots need to be captured again.
+""" }
